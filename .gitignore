@@ -179,3 +179,8 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Project data and generated outputs
+artifacts/
+march-machine-learning-mania-2026-data/
+cuda_*.exe
