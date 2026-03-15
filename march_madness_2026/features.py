@@ -9,9 +9,12 @@ from scipy import sparse
 from sklearn.linear_model import LogisticRegression
 
 from .config import DIVISION_CONFIGS, PipelinePaths, RECENT_WINDOW
+from .external import load_external_division_features
 from .utils import (
     build_matchup_id,
     ensure_directories,
+    load_frame,
+    load_json,
     invert_location,
     parse_submission_ids,
     save_frame,
@@ -60,6 +63,27 @@ DETAILED_EXTRA_STATS = {
     "LPF": "int16",
 }
 
+CONFERENCE_FEATURES = [
+    "conf_nonconf_win_pct",
+    "conf_nonconf_margin",
+    "conf_quality_mean",
+    "conf_quality_max",
+    "conf_bid_count",
+    "conf_champ",
+]
+
+MATCHUP_RATING_FEATURES = [
+    "elo_base_neutral_win_prob",
+    "elo_margin_neutral_win_prob",
+    "elo_recent_neutral_win_prob",
+    "elo_conf_prior_neutral_win_prob",
+    "elo_mean_neutral_win_prob",
+    "elo_base_neutral_spread",
+    "elo_margin_neutral_spread",
+    "elo_recent_neutral_spread",
+    "elo_conf_prior_neutral_spread",
+]
+
 
 @dataclass
 class DivisionFeaturePack:
@@ -71,8 +95,16 @@ class DivisionFeaturePack:
     metadata: dict
 
 
-def build_features(paths: PipelinePaths) -> dict[str, DivisionFeaturePack]:
-    ensure_directories(paths.artifacts_dir, paths.features_dir, paths.models_dir, paths.outputs_dir)
+def build_features(paths: PipelinePaths, include_external: bool = False) -> dict[str, DivisionFeaturePack]:
+    ensure_directories(
+        paths.artifacts_dir,
+        paths.features_dir,
+        paths.models_dir,
+        paths.outputs_dir,
+        paths.external_dir,
+        paths.external_raw_dir,
+        paths.external_processed_dir,
+    )
 
     stage1 = parse_submission_ids(
         pd.read_csv(paths.data_dir / "SampleSubmissionStage1.csv", dtype={"ID": "string", "Pred": "float32"})
@@ -87,12 +119,18 @@ def build_features(paths: PipelinePaths) -> dict[str, DivisionFeaturePack]:
         frames = load_division_frames(paths.data_dir, code)
         division_stage1 = stage1[stage1["T1_TeamID"].between(config.team_id_floor, config.team_id_ceiling)].copy()
         division_stage2 = stage2[stage2["T1_TeamID"].between(config.team_id_floor, config.team_id_ceiling)].copy()
+        external_features, external_report = load_external_division_features(paths.external_processed_dir, code) if include_external else (
+            pd.DataFrame(columns=["Season", "TeamID"]),
+            {"available": False, "reason": "External features not requested."},
+        )
         feature_pack = build_division_feature_pack(
             config=config,
             frames=frames,
             division_stage1=division_stage1,
             division_stage2=division_stage2,
             current_season=current_season,
+            external_features=external_features,
+            external_report=external_report,
         )
         persist_feature_pack(paths.features_dir, code, feature_pack)
         output[code] = feature_pack
@@ -102,6 +140,7 @@ def build_features(paths: PipelinePaths) -> dict[str, DivisionFeaturePack]:
             "current_season": current_season,
             "recent_window": RECENT_WINDOW,
             "divisions": sorted(output),
+            "include_external": include_external,
         },
         paths.features_dir / "build_metadata.json",
     )
@@ -120,8 +159,6 @@ def persist_feature_pack(features_dir: Path, division: str, feature_pack: Divisi
 
 
 def load_division_feature_pack(features_dir: Path, division: str) -> DivisionFeaturePack:
-    from .utils import load_frame, load_json
-
     division_dir = features_dir / division.lower()
     return DivisionFeaturePack(
         team_features=load_frame(division_dir / "team_features.pkl.gz"),
@@ -168,6 +205,8 @@ def build_division_feature_pack(
     division_stage1: pd.DataFrame,
     division_stage2: pd.DataFrame,
     current_season: int,
+    external_features: pd.DataFrame,
+    external_report: dict,
 ) -> DivisionFeaturePack:
     compact_games = frames["regular_compact"].query("DayNum <= 132").copy()
     detailed_games = frames["regular_detailed"].query("DayNum <= 132").copy()
@@ -176,7 +215,6 @@ def build_division_feature_pack(
     compact_long = compact_games_to_long(compact_games)
     detail_long = detailed_games_to_long(detailed_games)
     quality = compute_bradley_terry_quality(compact_games)
-    elo = compute_elo_ratings(compact_games)
     compact_summary, compact_feature_names = aggregate_compact_features(compact_long)
     schedule_strength = build_schedule_strength(compact_long, quality)
     conference_features = build_conference_features(
@@ -187,6 +225,7 @@ def build_division_feature_pack(
         conference_games=frames["conference_games"],
     )
     detail_summary, detail_feature_names = aggregate_detail_features(detail_long)
+    rating_family = compute_rating_family(compact_games, frames["team_conferences"])
     seed_features = build_seed_features(frames["seeds"])
     massey_features = build_massey_features(frames.get("massey")) if config.code == "M" else pd.DataFrame()
 
@@ -199,13 +238,19 @@ def build_division_feature_pack(
         compact_summary=compact_summary,
         detail_summary=detail_summary,
         quality=quality,
-        elo=elo,
+        rating_family=rating_family,
         schedule_strength=schedule_strength,
         conference_features=conference_features,
         seed_features=seed_features,
         massey_features=massey_features,
+        external_features=external_features,
     )
-    team_features, derived_feature_names = add_derived_team_features(team_features, config.code)
+    team_features, feature_groups = add_derived_team_features(
+        team_features=team_features,
+        division=config.code,
+        compact_feature_names=compact_feature_names,
+        detail_feature_names=detail_feature_names,
+    )
 
     train_pairs = build_tournament_training_pairs(frames["tourney_compact"])
     labels = train_pairs[["ID", "target"]].copy()
@@ -223,56 +268,7 @@ def build_division_feature_pack(
     )
     stage2_matchups["played"] = 0
 
-    compact_track = compact_feature_names + [
-        "seed_num",
-        "seed_available",
-        "play_in_flag",
-        "team_quality",
-        "elo_rating",
-        "schedule_strength",
-        "recent_schedule_strength",
-        "conf_nonconf_win_pct",
-        "conf_nonconf_margin",
-        "conf_quality_mean",
-        "conf_quality_max",
-        "conf_bid_count",
-        "conf_champ",
-        "net_strength",
-        "recent_net_strength",
-    ]
-    rich_track = detail_feature_names + derived_feature_names
-    if config.code == "M":
-        rich_track.extend(
-            [
-                "massey_median_rank",
-                "massey_best_rank",
-                "massey_worst_rank",
-                "massey_rank_std",
-                "massey_system_count",
-            ]
-        )
-    else:
-        rich_track.append("consensus_rating")
-
-    compact_track = sorted(set(compact_track))
-    rich_track = sorted(set(feature for feature in rich_track if feature in team_features.columns))
-
-    baseline_team_features = [
-        "seed_num",
-        "seed_available",
-        "play_in_flag",
-        "elo_rating",
-        "team_quality",
-        "schedule_strength",
-        "net_strength",
-        "recent_net_strength",
-    ]
-    feature_catalog = build_feature_catalog(
-        matchup_frame=train_matchups,
-        compact_team_features=compact_track,
-        rich_team_features=rich_track,
-        baseline_team_features=baseline_team_features,
-    )
+    feature_catalog = build_feature_catalog(matchup_frame=train_matchups, team_feature_groups=feature_groups)
 
     metadata = {
         "division": config.code,
@@ -284,6 +280,7 @@ def build_division_feature_pack(
         "team_feature_rows": int(len(team_features)),
         "max_regular_daynum": int(compact_games["DayNum"].max()),
         "max_detailed_daynum": int(detailed_games["DayNum"].max()),
+        "external_report": external_report,
     }
     return DivisionFeaturePack(
         team_features=team_features,
@@ -597,35 +594,101 @@ def compute_bradley_terry_quality(compact_games: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame.from_records(records)
 
 
-def compute_elo_ratings(compact_games: pd.DataFrame) -> pd.DataFrame:
+def compute_rating_family(compact_games: pd.DataFrame, team_conferences: pd.DataFrame) -> pd.DataFrame:
     base_rating = 1500.0
-    home_edge = 65.0
-    k_factor = 20.0
+    home_edge = 60.0
     carryover = 0.75
+    team_conf_lookup = team_conferences.set_index(["Season", "TeamID"])["ConfAbbrev"].to_dict()
 
-    ratings: dict[int, float] = {}
+    base_state: dict[int, float] = {}
+    margin_state: dict[int, float] = {}
+    recent_state: dict[int, float] = {}
+    conf_state: dict[int, float] = {}
+    uncertainty_state: dict[int, float] = {}
+    conference_prior: dict[str, float] = {}
     records: list[dict] = []
-    for season, season_games in compact_games.sort_values(["Season", "DayNum"]).groupby("Season"):
-        ratings = {team_id: carryover * value + (1.0 - carryover) * base_rating for team_id, value in ratings.items()}
+
+    for season, season_games in compact_games.sort_values(["Season", "DayNum", "WTeamID", "LTeamID"]).groupby("Season"):
         season_teams = sorted(set(season_games["WTeamID"]).union(season_games["LTeamID"]))
+        season_conf = {team_id: team_conf_lookup.get((int(season), int(team_id))) for team_id in season_teams}
+
+        base_ratings: dict[int, float] = {}
+        margin_ratings: dict[int, float] = {}
+        recent_ratings: dict[int, float] = {}
+        conf_ratings: dict[int, float] = {}
+        uncertainty_ratings: dict[int, float] = {}
+
         for team_id in season_teams:
-            ratings.setdefault(int(team_id), base_rating)
+            conf_name = season_conf.get(team_id)
+            conf_prior = conference_prior.get(str(conf_name), base_rating)
+            base_ratings[team_id] = carryover * base_state.get(team_id, base_rating) + (1.0 - carryover) * base_rating
+            margin_ratings[team_id] = carryover * margin_state.get(team_id, base_rating) + (1.0 - carryover) * base_rating
+            recent_ratings[team_id] = 0.65 * recent_state.get(team_id, base_rating) + 0.35 * base_rating
+            conf_seed = conf_state.get(team_id)
+            conf_ratings[team_id] = (0.65 * conf_seed + 0.35 * conf_prior) if conf_seed is not None else (0.45 * base_rating + 0.55 * conf_prior)
+            uncertainty_ratings[team_id] = min(350.0, uncertainty_state.get(team_id, 250.0) * 0.72 + 65.0)
 
         for game in season_games.itertuples(index=False):
             winner = int(game.WTeamID)
             loser = int(game.LTeamID)
-            winner_rating = ratings[winner]
-            loser_rating = ratings[loser]
             location_edge = home_edge if game.WLoc == "H" else (-home_edge if game.WLoc == "A" else 0.0)
-            expected_win = 1.0 / (1.0 + 10.0 ** (-(winner_rating + location_edge - loser_rating) / 400.0))
             margin = max(int(game.WScore) - int(game.LScore), 1)
-            margin_multiplier = np.log(margin + 1.0) * (2.2 / (((winner_rating - loser_rating) * 0.001) + 2.2))
-            rating_delta = k_factor * margin_multiplier * (1.0 - expected_win)
-            ratings[winner] += rating_delta
-            ratings[loser] -= rating_delta
+            mov_multiplier = np.log1p(margin)
+            recent_weight = float(np.exp((float(game.DayNum) - 132.0) / 55.0))
 
-        records.extend({"Season": int(season), "TeamID": team_id, "elo_rating": float(ratings[team_id])} for team_id in season_teams)
+            base_expected = elo_expected(base_ratings[winner] + location_edge, base_ratings[loser])
+            margin_expected = elo_expected(margin_ratings[winner] + location_edge, margin_ratings[loser])
+            recent_expected = elo_expected(recent_ratings[winner] + location_edge, recent_ratings[loser])
+            conf_expected = elo_expected(conf_ratings[winner] + location_edge, conf_ratings[loser])
+
+            base_delta = 18.0 * (1.0 - base_expected)
+            margin_delta = 20.0 * mov_multiplier * (1.0 - margin_expected)
+            recent_delta = 18.0 * mov_multiplier * recent_weight * (1.0 - recent_expected)
+            conf_delta = 16.0 * (1.0 - conf_expected)
+
+            base_ratings[winner] += base_delta
+            base_ratings[loser] -= base_delta
+            margin_ratings[winner] += margin_delta
+            margin_ratings[loser] -= margin_delta
+            recent_ratings[winner] += recent_delta
+            recent_ratings[loser] -= recent_delta
+            conf_ratings[winner] += conf_delta
+            conf_ratings[loser] -= conf_delta
+
+            uncertainty_ratings[winner] = max(60.0, uncertainty_ratings[winner] * 0.985)
+            uncertainty_ratings[loser] = max(60.0, uncertainty_ratings[loser] * 0.985)
+
+        conference_groups: dict[str, list[float]] = {}
+        for team_id, rating in conf_ratings.items():
+            conf_name = season_conf.get(team_id)
+            if conf_name is None or pd.isna(conf_name):
+                continue
+            conference_groups.setdefault(str(conf_name), []).append(float(rating))
+        conference_prior = {conf_name: float(np.mean(values)) for conf_name, values in conference_groups.items()}
+
+        for team_id in season_teams:
+            base_state[team_id] = base_ratings[team_id]
+            margin_state[team_id] = margin_ratings[team_id]
+            recent_state[team_id] = recent_ratings[team_id]
+            conf_state[team_id] = conf_ratings[team_id]
+            uncertainty_state[team_id] = uncertainty_ratings[team_id]
+            records.append(
+                {
+                    "Season": int(season),
+                    "TeamID": int(team_id),
+                    "elo_rating": float(base_ratings[team_id]),
+                    "elo_base_rating": float(base_ratings[team_id]),
+                    "elo_margin_rating": float(margin_ratings[team_id]),
+                    "elo_recent_rating": float(recent_ratings[team_id]),
+                    "elo_conf_prior_rating": float(conf_ratings[team_id]),
+                    "elo_uncertainty": float(uncertainty_ratings[team_id]),
+                }
+            )
     return pd.DataFrame.from_records(records)
+
+
+def elo_expected(rating_a: float, rating_b: float) -> float:
+    return 1.0 / (1.0 + 10.0 ** (-(rating_a - rating_b) / 400.0))
 
 
 def build_schedule_strength(compact_long: pd.DataFrame, quality: pd.DataFrame) -> pd.DataFrame:
@@ -688,19 +751,7 @@ def build_conference_features(
     features = features.merge(bid_counts, on=["Season", "team_conf"], how="left")
     features = features.merge(champions, on=["Season", "team_conf"], how="left")
     features["conf_champ"] = (features["TeamID"] == features["conf_champion_team_id"]).astype(float)
-    return features[
-        [
-            "Season",
-            "TeamID",
-            "team_conf",
-            "conf_nonconf_win_pct",
-            "conf_nonconf_margin",
-            "conf_quality_mean",
-            "conf_quality_max",
-            "conf_bid_count",
-            "conf_champ",
-        ]
-    ]
+    return features[["Season", "TeamID", "team_conf", *CONFERENCE_FEATURES]]
 
 
 def build_seed_features(seeds: pd.DataFrame) -> pd.DataFrame:
@@ -738,11 +789,12 @@ def assemble_team_features(
     compact_summary: pd.DataFrame,
     detail_summary: pd.DataFrame,
     quality: pd.DataFrame,
-    elo: pd.DataFrame,
+    rating_family: pd.DataFrame,
     schedule_strength: pd.DataFrame,
     conference_features: pd.DataFrame,
     seed_features: pd.DataFrame,
     massey_features: pd.DataFrame,
+    external_features: pd.DataFrame,
 ) -> pd.DataFrame:
     regular_teams = pd.concat(
         [
@@ -753,13 +805,18 @@ def assemble_team_features(
     ).drop_duplicates()
     base = pd.concat([regular_teams, stage_team_pool], ignore_index=True).drop_duplicates()
     base = base.merge(teams[["TeamID", "TeamName"]], on="TeamID", how="left")
-    base = base.merge(compact_summary, on=["Season", "TeamID"], how="left")
-    base = base.merge(detail_summary, on=["Season", "TeamID"], how="left")
-    base = base.merge(quality, on=["Season", "TeamID"], how="left")
-    base = base.merge(elo, on=["Season", "TeamID"], how="left")
-    base = base.merge(schedule_strength, on=["Season", "TeamID"], how="left")
-    base = base.merge(conference_features, on=["Season", "TeamID"], how="left")
-    base = base.merge(seed_features, on=["Season", "TeamID"], how="left")
+    for frame in [
+        compact_summary,
+        detail_summary,
+        quality,
+        rating_family,
+        schedule_strength,
+        conference_features,
+        seed_features,
+        external_features,
+    ]:
+        if frame is not None and not frame.empty:
+            base = base.merge(frame, on=["Season", "TeamID"], how="left")
     if not massey_features.empty:
         base = base.merge(massey_features, on=["Season", "TeamID"], how="left")
 
@@ -769,24 +826,111 @@ def assemble_team_features(
     return base
 
 
-def add_derived_team_features(team_features: pd.DataFrame, division: str) -> tuple[pd.DataFrame, list[str]]:
+def add_derived_team_features(
+    team_features: pd.DataFrame,
+    division: str,
+    compact_feature_names: list[str],
+    detail_feature_names: list[str],
+) -> tuple[pd.DataFrame, dict[str, list[str]]]:
     frame = team_features.copy()
     frame["net_strength"] = frame["net_eff"].fillna(frame["avg_point_diff"])
     frame["recent_net_strength"] = frame["recent_net_eff"].fillna(frame["recent_point_diff"])
     frame["seed_num"] = frame["seed_num"].astype(float)
 
-    if division == "W":
-        frame["consensus_rating"] = season_zscore(frame, "elo_rating")
-        frame["consensus_rating"] += season_zscore(frame, "net_strength")
-        frame["consensus_rating"] += season_zscore(frame, "schedule_strength")
-        frame["consensus_rating"] = frame["consensus_rating"] / 3.0
-    else:
-        frame["consensus_rating"] = np.nan
+    for base_feature in ["elo_base_rating", "elo_margin_rating", "elo_recent_rating", "elo_conf_prior_rating"]:
+        adjusted_name = f"{base_feature.replace('_rating', '')}_adjusted"
+        frame[adjusted_name] = frame[base_feature] + 75.0 * frame["schedule_strength"].fillna(0.0)
 
-    derived = ["net_strength", "recent_net_strength", "rich_track_available"]
-    if division == "W":
-        derived.append("consensus_rating")
-    return frame, derived
+    frame["elo_mean_rating"] = frame[
+        ["elo_base_rating", "elo_margin_rating", "elo_recent_rating", "elo_conf_prior_rating"]
+    ].mean(axis=1)
+    frame["elo_rating_spread"] = frame[
+        ["elo_base_rating", "elo_margin_rating", "elo_recent_rating", "elo_conf_prior_rating"]
+    ].std(axis=1)
+
+    if "public_net_rank" in frame.columns:
+        frame["public_net_strength"] = -frame["public_net_rank"]
+    else:
+        frame["public_net_strength"] = np.nan
+    if "public_cbb_rating" in frame.columns:
+        frame["public_cbb_rating_z"] = season_zscore(frame, "public_cbb_rating")
+    else:
+        frame["public_cbb_rating_z"] = np.nan
+
+    consensus_inputs = [
+        "elo_base_rating",
+        "elo_margin_rating",
+        "elo_recent_rating",
+        "elo_conf_prior_rating",
+        "net_strength",
+        "schedule_strength",
+    ]
+    frame["consensus_rating"] = np.nanmean(
+        np.column_stack([season_zscore(frame, column).to_numpy() for column in consensus_inputs]),
+        axis=1,
+    )
+
+    seed_team_features = ["seed_num", "seed_available", "play_in_flag"]
+    core_compact_team_features = compact_feature_names + [
+        "team_quality",
+        "schedule_strength",
+        "recent_schedule_strength",
+        *CONFERENCE_FEATURES,
+        "net_strength",
+        "recent_net_strength",
+        "rich_track_available",
+    ]
+    rating_family_team_features = [
+        "elo_rating",
+        "elo_base_rating",
+        "elo_margin_rating",
+        "elo_recent_rating",
+        "elo_conf_prior_rating",
+        "elo_uncertainty",
+        "elo_base_adjusted",
+        "elo_margin_adjusted",
+        "elo_recent_adjusted",
+        "elo_conf_prior_adjusted",
+        "elo_mean_rating",
+        "elo_rating_spread",
+        "consensus_rating",
+    ]
+    public_team_features = [column for column in frame.columns if column.startswith("public_")]
+    detail_track_team_features = detail_feature_names + ["net_strength", "recent_net_strength", "consensus_rating"]
+    if division == "M":
+        detail_track_team_features.extend(
+            [
+                "massey_median_rank",
+                "massey_best_rank",
+                "massey_worst_rank",
+                "massey_rank_std",
+                "massey_system_count",
+            ]
+        )
+
+    groups = {
+        "seed": sorted(set(seed_team_features)),
+        "baseline_current": sorted(
+            set(
+                seed_team_features
+                + [
+                    "team_quality",
+                    "elo_base_rating",
+                    "elo_margin_rating",
+                    "elo_recent_rating",
+                    "elo_conf_prior_rating",
+                    "schedule_strength",
+                    "net_strength",
+                    "recent_net_strength",
+                ]
+            )
+        ),
+        "core_compact": sorted(set(feature for feature in core_compact_team_features if feature in frame.columns)),
+        "rating_family": sorted(set(feature for feature in rating_family_team_features if feature in frame.columns)),
+        "public_ratings": sorted(set(feature for feature in public_team_features if feature in frame.columns)),
+        "detail_track": sorted(set(feature for feature in detail_track_team_features if feature in frame.columns)),
+    }
+    return frame, groups
 
 
 def season_zscore(frame: pd.DataFrame, column: str) -> pd.Series:
@@ -831,17 +975,29 @@ def build_matchup_features(pairs: pd.DataFrame, team_features: pd.DataFrame, div
         diff = matchup[f"T1_{feature}"] - matchup[f"T2_{feature}"]
         extra_columns[f"{feature}_diff"] = diff
         extra_columns[f"{feature}_gap"] = diff.abs()
-    extra_columns["division"] = pd.Series(division, index=matchup.index, dtype="string")
+    extra_columns["division_flag"] = pd.Series(1.0 if division == "M" else 0.0, index=matchup.index, dtype=float)
+    extra_columns["elo_base_neutral_win_prob"] = 1.0 / (1.0 + 10.0 ** (-extra_columns["elo_base_rating_diff"] / 400.0))
+    extra_columns["elo_margin_neutral_win_prob"] = 1.0 / (1.0 + 10.0 ** (-extra_columns["elo_margin_rating_diff"] / 400.0))
+    extra_columns["elo_recent_neutral_win_prob"] = 1.0 / (1.0 + 10.0 ** (-extra_columns["elo_recent_rating_diff"] / 400.0))
+    extra_columns["elo_conf_prior_neutral_win_prob"] = 1.0 / (1.0 + 10.0 ** (-extra_columns["elo_conf_prior_rating_diff"] / 400.0))
+    extra_columns["elo_mean_neutral_win_prob"] = 1.0 / (1.0 + 10.0 ** (-extra_columns["elo_mean_rating_diff"] / 400.0))
+    for feature in ["elo_base_rating", "elo_margin_rating", "elo_recent_rating", "elo_conf_prior_rating"]:
+        extra_columns[f"{feature.replace('_rating', '')}_neutral_spread"] = extra_columns[f"{feature}_diff"] / 25.0
+    if "public_cbb_rating_diff" in extra_columns:
+        extra_columns["public_cbb_implied_neutral_spread"] = extra_columns["public_cbb_rating_diff"]
     return pd.concat([matchup, pd.DataFrame(extra_columns)], axis=1)
 
 
-def build_feature_catalog(
-    matchup_frame: pd.DataFrame,
-    compact_team_features: list[str],
-    rich_team_features: list[str],
-    baseline_team_features: list[str],
-) -> dict:
-    excluded = {"ID", "Season", "T1_TeamID", "T2_TeamID", "target", "played", "division"}
+def build_feature_catalog(matchup_frame: pd.DataFrame, team_feature_groups: dict[str, list[str]]) -> dict:
+    excluded = {"ID", "Season", "T1_TeamID", "T2_TeamID", "target", "played"}
+    matchup_only_groups = {
+        "seed": [],
+        "baseline_current": MATCHUP_RATING_FEATURES,
+        "core_compact": [],
+        "rating_family": MATCHUP_RATING_FEATURES + ["public_cbb_implied_neutral_spread"],
+        "public_ratings": ["public_cbb_implied_neutral_spread"],
+        "detail_track": [],
+    }
 
     def expand_feature_group(team_features: list[str]) -> list[str]:
         expanded: list[str] = []
@@ -849,7 +1005,15 @@ def build_feature_catalog(
             for candidate in (f"T1_{feature}", f"T2_{feature}", f"{feature}_diff", f"{feature}_gap"):
                 if candidate in matchup_frame.columns:
                     expanded.append(candidate)
-        return sorted(set(expanded))
+        return expanded
+
+    groups: dict[str, list[str]] = {}
+    for group_name, team_features in team_feature_groups.items():
+        expanded = expand_feature_group(team_features)
+        expanded.extend(
+            feature for feature in matchup_only_groups.get(group_name, []) if feature in matchup_frame.columns
+        )
+        groups[group_name] = sorted(set(expanded))
 
     all_numeric = [
         column
@@ -857,8 +1021,6 @@ def build_feature_catalog(
         if column not in excluded and pd.api.types.is_numeric_dtype(matchup_frame[column])
     ]
     return {
-        "baseline": expand_feature_group(baseline_team_features),
-        "compact": expand_feature_group(compact_team_features),
-        "rich": sorted(set(expand_feature_group(compact_team_features + rich_team_features))),
+        "groups": groups,
         "all_numeric": sorted(all_numeric),
     }

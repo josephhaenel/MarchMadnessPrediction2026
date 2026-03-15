@@ -8,6 +8,10 @@ RECENT_WINDOW = 10
 PROBABILITY_CLIP = (0.025, 0.975)
 DEFAULT_TUNING_SEASONS = list(range(2016, 2022))
 DEFAULT_BACKTEST_SEASONS = [2022, 2023, 2024, 2025]
+DEFAULT_EXTERNAL_START_SEASON = 2015
+MAX_SELECTED_MODELS = 3
+MODEL_CORRELATION_THRESHOLD = 0.985
+DIVISION_GUARDRAIL_DELTA = 0.002
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,9 @@ class PipelinePaths:
     features_dir: Path
     models_dir: Path
     outputs_dir: Path
+    external_dir: Path
+    external_raw_dir: Path
+    external_processed_dir: Path
 
     @classmethod
     def from_project_root(
@@ -70,4 +77,7 @@ class PipelinePaths:
             features_dir=resolved_artifacts / "features",
             models_dir=resolved_artifacts / "models",
             outputs_dir=resolved_artifacts / "outputs",
+            external_dir=resolved_artifacts / "external",
+            external_raw_dir=resolved_artifacts / "external" / "raw",
+            external_processed_dir=resolved_artifacts / "external" / "processed",
         )

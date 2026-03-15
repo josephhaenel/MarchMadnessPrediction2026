@@ -26,6 +26,13 @@ def main() -> None:
         choices=["auto", "cpu", "cuda"],
         help="XGBoost device selection. 'auto' prefers CUDA when available.",
     )
+    parser.add_argument(
+        "--model-set",
+        type=str,
+        default="elo_first",
+        choices=["elo_first"],
+        help="Model registry to train. Current implementation uses the Elo-first candidate search stack.",
+    )
     args = parser.parse_args()
 
     paths = PipelinePaths.from_project_root(Path(__file__).resolve().parent, args.data_dir, args.artifacts_dir)
@@ -34,6 +41,7 @@ def main() -> None:
         tuning_seasons=parse_seasons(args.tuning_seasons),
         backtest_seasons=parse_seasons(args.backtest_seasons),
         device=args.device,
+        model_set=args.model_set,
     )
 
 

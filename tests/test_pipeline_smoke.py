@@ -5,7 +5,13 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from march_madness_2026.modeling import brier_decomposition, fit_blend_weights
+from march_madness_2026.modeling import (
+    apply_calibrator,
+    brier_decomposition,
+    choose_best_calibrator,
+    fit_blend_weights,
+    select_models_for_blend,
+)
 from march_madness_2026.utils import build_matchup_id, parse_submission_ids, seed_to_number
 
 
@@ -45,6 +51,32 @@ class ModelingTests(unittest.TestCase):
         self.assertIn("reliability", result)
         self.assertIn("resolution", result)
         self.assertIn("uncertainty", result)
+
+    def test_select_models_for_blend(self) -> None:
+        leaderboard = {
+            "seed_logit": {"oof_brier": 0.18},
+            "elo_logit": {"oof_brier": 0.17},
+            "xgb_compact": {"oof_brier": 0.175},
+            "xgb_public": {"oof_brier": 0.176},
+        }
+        correlation_matrix = {
+            "seed_logit": {"seed_logit": 1.0, "elo_logit": 0.9, "xgb_compact": 0.91, "xgb_public": 0.92},
+            "elo_logit": {"seed_logit": 0.9, "elo_logit": 1.0, "xgb_compact": 0.99, "xgb_public": 0.96},
+            "xgb_compact": {"seed_logit": 0.91, "elo_logit": 0.99, "xgb_compact": 1.0, "xgb_public": 0.95},
+            "xgb_public": {"seed_logit": 0.92, "elo_logit": 0.96, "xgb_compact": 0.95, "xgb_public": 1.0},
+        }
+        selected = select_models_for_blend(leaderboard, correlation_matrix, production_baseline=0.19)
+        self.assertEqual(selected[0], "elo_logit")
+        self.assertNotIn("xgb_compact", selected)
+
+    def test_choose_best_calibrator(self) -> None:
+        blended_pred = np.array([0.1, 0.3, 0.7, 0.9])
+        target = np.array([0.0, 0.0, 1.0, 1.0])
+        calibrator = choose_best_calibrator(blended_pred, target)
+        calibrated = apply_calibrator(calibrator, blended_pred)
+        self.assertIn(calibrator["name"], {"none", "platt", "isotonic"})
+        self.assertTrue(np.all(calibrated >= 0.025))
+        self.assertTrue(np.all(calibrated <= 0.975))
 
 
 if __name__ == "__main__":
